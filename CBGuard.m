@@ -14,6 +14,14 @@ static IMP g_carBridgeEntry = NULL;
 static BOOL g_wrapped = NO;
 static const char *kLogPath = "/var/mobile/Library/Caches/CBGuard.log";
 
+static void cbg_raw(const char *tag) {
+    const char *paths[] = { "/var/mobile/Library/Caches/CBGuard.raw", "/tmp/CBGuard.raw" };
+    for (int i = 0; i < 2; i++) {
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { write(fd, tag, strlen(tag)); close(fd); return; }
+    }
+}
+
 static void cbg_log(NSString *msg) {
     @try {
         NSString *line = [NSString stringWithFormat:@"[CBGuard] %@ %@\n", [NSDate date], msg ?: @""];
@@ -56,6 +64,7 @@ static void cbg_guard(id self, SEL _cmd, id sceneHandle, id diff, id previousSet
 
 static void cbg_try_install(void) {
     if (g_wrapped) return;
+    cbg_raw("try-install\n");
     Class cls = objc_getClass("SBAppViewController");
     if (!cls) return;
     SEL sel = NSSelectorFromString(@"sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
@@ -85,8 +94,11 @@ static void cbg_poll(int n) {
 }
 
 __attribute__((constructor)) static void cbg_ctor(void) {
+    cbg_raw("ctor-enter\n");
     cbg_log(@"loaded");
+    cbg_raw("after-log\n");
     dispatch_async(dispatch_get_main_queue(), ^{
+        cbg_raw("async-enter\n");
         cbg_poll(0);
     });
 }
