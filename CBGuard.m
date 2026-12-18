@@ -13,6 +13,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 static IMP g_carBridgeEntry = NULL;
 static BOOL g_wrapped = NO;
@@ -27,16 +28,38 @@ static void cbg_raw(const char *tag) {
     }
 }
 
+static void cbg_rawfmt(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+        const char *paths[] = { "/var/mobile/Library/Caches/CBGuard.raw", "/tmp/CBGuard.raw" };
+        for (int i = 0; i < 2; i++) {
+            int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) { write(fd, buf, n); close(fd); return; }
+        }
+    }
+}
+
 static void cbg_log(NSString *msg) {
+    cbg_raw("[log] enter\n");
     @try {
         NSString *line = [NSString stringWithFormat:@"[CBGuard] %@ %@\n", [NSDate date], msg ?: @""];
+        cbg_raw("[log] formatted\n");
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        cbg_raw("[log] data\n");
         int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd >= 0) {
             write(fd, data.bytes, data.length);
             close(fd);
+            cbg_raw("[log] wrote\n");
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (__unused NSException *e) {
+        cbg_raw("[log] exception\n");
+    }
 }
 
 static const void *cbg_strip(const void *p) {
@@ -123,13 +146,24 @@ static void cbg_try_install(void) {
     method_setImplementation(m, (IMP)cbg_guard);
     g_wrapped = YES;
     cbg_log_imp_state("WRAPPED");
+    cbg_rawfmt("WRAPPED cur=%p guard=%p\n", cbg_strip((const void *)cur), cbg_strip((const void *)cbg_guard));
 }
 
 static void cbg_poll(int n) {
     if (g_wrapped || n > 300) return;
     cbg_try_install();
     if (g_wrapped) return;
-    if (n == 4 || n == 30) cbg_log_imp_state("POLL");
+    if (n == 4 || n == 30 || n == 120) {
+        cbg_log_imp_state("POLL");
+        Class cls = objc_getClass("SBAppViewController");
+        SEL sel = NSSelectorFromString(@"sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
+        Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+        IMP cur = m ? method_getImplementation(m) : NULL;
+        const void *p = cbg_strip((const void *)cur);
+        Dl_info info; memset(&info, 0, sizeof(info));
+        const char *path = (p && dladdr(p, &info) && info.dli_fname) ? info.dli_fname : "(none)";
+        cbg_rawfmt("POLL n=%d cur=%p path=%s\n", n, p, path);
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         cbg_poll(n + 1);
