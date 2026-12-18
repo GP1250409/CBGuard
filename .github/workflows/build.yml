@@ -1,0 +1,38 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64e + arm64 tweak with Apple toolchain
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos --show-sdk-version || true
+          FLAGS="-isysroot $SDK -fobjc-arc -O2 -fmodules -fobjc-exceptions -fexceptions"
+          LDFLAGS="-isysroot $SDK -dynamiclib -framework Foundation -Wl,-undefined,dynamic_lookup -install_name @rpath/CBGuard.dylib"
+          xcrun clang $FLAGS $LDFLAGS -arch arm64e -miphoneos-version-min=16.0 -target arm64e-apple-ios16.0 -o CBGuard.arm64e.dylib CBGuard.m
+          xcrun clang $FLAGS $LDFLAGS -arch arm64  -miphoneos-version-min=16.0 -target arm64-apple-ios16.0  -o CBGuard.arm64.dylib CBGuard.m
+          lipo -create CBGuard.arm64e.dylib CBGuard.arm64.dylib -output CBGuard.dylib
+          mkdir -p out
+          cp CBGuard.dylib out/CBGuard.dylib
+          cp CBGuard.plist out/CBGuard.plist
+          # ad-hoc sign (fat binary, arm64e-aware)
+          codesign --force --sign - --timestamp=none out/CBGuard.dylib
+          codesign -dv --verbose=2 out/CBGuard.dylib 2>&1 | head -20 || true
+          lipo -info out/CBGuard.dylib
+          file out/CBGuard.dylib
+          shasum -a 256 out/CBGuard.dylib | tee out/sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CBGuard
+          path: out/
+          if-no-files-found: error
