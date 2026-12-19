@@ -40,6 +40,19 @@ int main(int argc,char **argv) { @autoreleasepool {
     if(argc==2){void *module=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);if(!module){fprintf(stderr,"%s\n",dlerror());return 2;}puts("DLOPEN_OK");}
     FixtureObserver *o=[FixtureObserver new]; a=[NSObject new];b=[NSObject new];c=[NSObject new];
     NSString *reason=@"Something changed the scene's (demo) foreground status out from underneath us (current mode: 2, diff: d, window: w).";
+    // Validate the OS exception name, text formatting, and the availability of
+    // addresses on a real Foundation assertion, independently of synthetic PCs.
+    BOOL captured=NO;
+    @try {
+        [[NSAssertionHandler currentHandler] handleFailureInMethod:@selector(sceneHandle:didUpdateSettingsWithDiff:previousSettings:) object:o file:@"FixtureObserver.m" lineNumber:443 description:@"%@",reason];
+    } @catch(NSException *caught) {
+        assert([caught.name isEqualToString:NSInternalInconsistencyException]);
+        assert([caught.reason containsString:reason]);
+        assert(caught.callStackReturnAddresses.count>2);
+        assert(!matches(caught));
+        captured=YES; puts("REAL_ASSERTION_NEGATIVE_OK");
+    }
+    assert(captured);
     TestFault *e=[[TestFault alloc] initWithName:NSInternalInconsistencyException reason:reason userInfo:nil];
     NSArray *good=@[@1,@2,@3,@0x100a1c38,@0x2002b17c,@6,@0x2002ab48]; e.trace=good;
     check(o,e,YES); // unprotected reproduction
