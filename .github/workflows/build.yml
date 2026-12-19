@@ -1,7 +1,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, fix/scene-443-guard-20261219]
   workflow_dispatch:
 jobs:
   build:
@@ -14,6 +14,8 @@ jobs:
         run: |
           set -euo pipefail
           xcode-select -p
+          xcrun --sdk macosx clang -O2 -fobjc-arc -fobjc-exceptions -fexceptions -framework Foundation Fixture.m -o fixture-mac
+          ./fixture-mac
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK=$SDK"
           xcrun --sdk iphoneos --show-sdk-version || true
@@ -30,7 +32,11 @@ jobs:
           codesign -dv --verbose=2 out/CBGuard.dylib 2>&1 | head -20 || true
           lipo -info out/CBGuard.dylib
           file out/CBGuard.dylib
-          shasum -a 256 out/CBGuard.dylib | tee out/sha256.txt
+          xcrun clang $FLAGS -target arm64e-apple-ios16.0 -framework Foundation Fixture.m -o out/fixture-ios
+          codesign --force --sign - --timestamp=none out/fixture-ios
+          codesign --verify --strict --all-architectures out/CBGuard.dylib
+          codesign --verify --strict out/fixture-ios
+          shasum -a 256 out/CBGuard.dylib out/fixture-ios | tee out/sha256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: CBGuard

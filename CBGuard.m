@@ -1,182 +1,124 @@
-// CBGuard - guards SpringBoard against CarBridge 2.1.1's scene foreground assertion.
-// Build: .github/workflows/build.yml (macOS runner, Apple clang, arm64 + arm64e).
+// Containment only. Never write FBScene settings or patch CarBridge on disk.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
 #import <dispatch/dispatch.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <ptrauth.h>
+#import <sys/sysctl.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <time.h>
 #import <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <time.h>
-#include <sys/stat.h>
-#include <stdlib.h>
-#include <stdarg.h>
+#import <string.h>
+#import <stdlib.h>
+#import <stdatomic.h>
+#import "Policy.h"
 
-static IMP g_carBridgeEntry = NULL;
-static BOOL g_wrapped = NO;
-static const char *kLogPath = "/var/mobile/Library/Caches/CBGuard.log";
-static const char *kBootPath = "/var/mobile/Library/Caches/CBGuard.boots";
-
-static void cbg_raw(const char *tag) {
-    const char *paths[] = { "/var/mobile/Library/Caches/CBGuard.raw", "/tmp/CBGuard.raw" };
-    for (int i = 0; i < 2; i++) {
-        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) { write(fd, tag, strlen(tag)); close(fd); return; }
-    }
-}
-
-static void cbg_rawfmt(const char *fmt, ...) {
-    char buf[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
-        const char *paths[] = { "/var/mobile/Library/Caches/CBGuard.raw", "/tmp/CBGuard.raw" };
-        for (int i = 0; i < 2; i++) {
-            int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (fd >= 0) { write(fd, buf, n); close(fd); return; }
-        }
-    }
-}
-
-static void cbg_log(NSString *msg) {
-    cbg_raw("[log] enter\n");
-    @try {
-        NSString *line = [NSString stringWithFormat:@"[CBGuard] %@ %@\n", [NSDate date], msg ?: @""];
-        cbg_raw("[log] formatted\n");
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        cbg_raw("[log] data\n");
-        int fd = open(kLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) {
-            write(fd, data.bytes, data.length);
-            close(fd);
-            cbg_raw("[log] wrote\n");
-        }
-    } @catch (__unused NSException *e) {
-        cbg_raw("[log] exception\n");
-    }
-}
-
-static const void *cbg_strip(const void *p) {
-    if (!p) return NULL;
-    return ptrauth_strip(p, ptrauth_key_function_pointer);
-}
-
-// Returns YES if this SpringBoard boot is allowed to install the guard.
-// If SpringBoard restarts 3 times within 120s, skip installing (avoid crash loop / safe mode).
-static BOOL cbg_boot_allowed(void) {
-    time_t now = time(NULL);
-    int rapid = 0;
+static _Atomic(IMP) nextObserver;
+static uintptr_t sbImage, cbImage;
+static void mark(const char *tag) {
+#ifndef CBG_FIXTURE
+    char line[100]; int len=snprintf(line,sizeof line,"%lld pid=%d %s\n",(long long)time(NULL),getpid(),tag);
+    if(len<=0 || (size_t)len>=sizeof line) return;
+    int fd=open("/var/mobile/Library/Caches/CBG443.log",O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600);
+    if(fd<0) return;
     struct stat st;
-    if (stat(kBootPath, &st) == 0 && (now - st.st_mtime) <= 120) {
-        char buf[32] = {0};
-        int fd = open(kBootPath, O_RDONLY);
-        if (fd >= 0) {
-            ssize_t n = read(fd, buf, sizeof(buf) - 1);
-            close(fd);
-            if (n > 0) rapid = atoi(buf);
+    if(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() && st.st_nlink==1 && st.st_size<65536)
+        (void)write(fd,line,(size_t)len);
+    close(fd);
+#else
+    puts(tag);
+#endif
+}
+static BOOL matches(NSException *e) {
+    if(![e.name isEqualToString:NSInternalInconsistencyException]) return NO;
+    NSString *reason=e.reason;
+    if(![reason containsString:@"Something changed the scene's ("] ||
+       ![reason containsString:@") foreground status out from underneath us (current mode: "]) return NO;
+    NSArray<NSNumber *> *trace=e.callStackReturnAddresses;
+    uintptr_t pcs[64]; size_t n=MIN(trace.count,64UL);
+    for(size_t i=0;i<n;i++) pcs[i]=(uintptr_t)trace[i].unsignedLongLongValue;
+    return cbgStack(pcs,n,sbImage,cbImage);
+}
+static void observe(id self,SEL cmd,id handle,id diff,id old) {
+    IMP target=atomic_load(&nextObserver);
+    @try {
+        ((void (*)(id,SEL,id,id,id))target)(self,cmd,handle,diff,old);
+    } @catch(NSException *e) {
+        if(!matches(e)) { mark("RETHROW"); @throw; }
+        mark("MATCH_443");
+    }
+}
+static BOOL cbgWrap(Class cls,uintptr_t sb,uintptr_t cb) {
+    if(!cls || !sb || !cb || atomic_load(&nextObserver)) return NO;
+    SEL cmd=sel_registerName("sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
+    Method m=class_getInstanceMethod(cls,cmd);
+    if(!m || method_getNumberOfArguments(m)!=5) return NO;
+    Class parent=class_getSuperclass(cls);
+    if(parent && m==class_getInstanceMethod(parent,cmd)) return NO;
+    char t[64]={0}; method_getReturnType(m,t,sizeof t); if(t[0]!='v') return NO;
+    for(unsigned i=0;i<5;i++) {
+        method_getArgumentType(m,i,t,sizeof t);
+        if(t[0]!=(i==1?':':'@') || t[1]=='?') return NO;
+    }
+    IMP prior=method_getImplementation(m);
+    if(!prior || prior==(IMP)observe) return NO;
+    sbImage=sb; cbImage=cb; atomic_store(&nextObserver,prior);
+    IMP displaced=method_setImplementation(m,(IMP)observe);
+    if(displaced && displaced!=prior && displaced!=(IMP)observe) atomic_store(&nextObserver,displaced);
+    mark("WRAPPED"); return YES;
+}
+#ifndef CBG_FIXTURE
+static uintptr_t image(const char *suffix,const uint8_t expected[16]) {
+    size_t len=strlen(suffix); uint32_t count=_dyld_image_count();
+    for(uint32_t i=0;i<count;i++) {
+        const char *path=_dyld_get_image_name(i);
+        if(!path || strlen(path)<len || strcmp(path+strlen(path)-len,suffix)) continue;
+        const struct mach_header_64 *h=(const struct mach_header_64 *)_dyld_get_image_header(i);
+        if(!h || h->magic!=MH_MAGIC_64 || h->sizeofcmds>1048576) continue;
+        const uint8_t *p=(const uint8_t *)(h+1), *end=p+h->sizeofcmds;
+        for(uint32_t j=0;j<h->ncmds && (size_t)(end-p)>=sizeof(struct load_command);j++) {
+            const struct load_command *lc=(const void *)p;
+            if(lc->cmdsize<sizeof(*lc) || lc->cmdsize>(size_t)(end-p)) break;
+            if(lc->cmd==LC_UUID && lc->cmdsize==sizeof(struct uuid_command) &&
+               !memcmp(((const struct uuid_command *)p)->uuid,expected,16)) return (uintptr_t)h;
+            p+=lc->cmdsize;
         }
     }
-    rapid++;
-    char out[32];
-    int len = snprintf(out, sizeof(out), "%d", rapid);
-    int fd = open(kBootPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) { write(fd, out, len); close(fd); }
-    if (rapid >= 3) {
-        cbg_log([NSString stringWithFormat:@"CRASH-LOOP-GUARD rapid=%d skip guard this boot", rapid]);
-        return NO;
+    return 0;
+}
+// Do not re-arm on a second rapid SpringBoard launch. No timer in steady state.
+static BOOL permit(void) {
+    int fd=open("/var/mobile/Library/Caches/CBG443.boot",O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600);
+    if(fd<0) return NO;
+    struct stat s; BOOL ok=NO;
+    if(!fstat(fd,&s) && S_ISREG(s.st_mode) && s.st_nlink==1 && s.st_uid==geteuid()) {
+        BOOL recent=s.st_size>0 && time(NULL)-s.st_mtime<120;
+        ok=write(fd,"1",1)==1 && !recent;
     }
-    return YES;
+    close(fd);return ok;
 }
-
-static BOOL cbg_is_carBridge_imp(IMP imp) {
-    const void *p = cbg_strip((const void *)imp);
-    if (!p) return NO;
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    if (dladdr(p, &info) && info.dli_fname) {
-        if (strstr(info.dli_fname, "CarBridge") != NULL) return YES;
+static void install(unsigned attempt) {
+    static const uint8_t sbID[]={0x91,0xd0,0x9b,0x29,0xa3,0x28,0x3a,0x4c,0xbe,0xe6,0xd1,0xeb,0x63,0x79,0x19,0x54};
+    static const uint8_t cbID[]={0xee,0xca,0xa4,0x49,0x9f,0x54,0x36,0xd6,0xbe,0xa7,0xa7,0x63,0x3b,0x6f,0xff,0x8a};
+    uintptr_t sb=image("/SpringBoard.framework/SpringBoard",sbID);
+    uintptr_t cb=image("/CarBridge.dylib",cbID);
+    if(!sb || !cb) {
+        if(attempt>=4) {mark("SKIP_IMAGES");return;}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{install(attempt+1);});
+        return;
     }
-    return NO;
+    if(!permit()){mark("SKIP_BOOT_OR_IO");return;}
+    if(!cbgWrap(objc_lookUpClass("SBAppViewController"),sb,cb)) mark("SKIP_ABI");
 }
-
-static void cbg_guard(id self, SEL _cmd, id sceneHandle, id diff, id previousSettings) {
-    IMP entry = g_carBridgeEntry;
-    if (!entry) return;
-    @try {
-        ((void (*)(id, SEL, id, id, id))entry)(self, _cmd, sceneHandle, diff, previousSettings);
-    } @catch (NSException *e) {
-        cbg_log([NSString stringWithFormat:@"CAUGHT %@: %@", e.name, e.reason]);
-    } @catch (id any) {
-        cbg_log(@"CAUGHT non-NSException");
-    }
+__attribute__((constructor)) static void start(void) {
+#if defined(__arm64e__)
+    if(strcmp(getprogname(),"SpringBoard")) return;
+    char build[64]={0}; size_t n=sizeof build;
+    if(sysctlbyname("kern.osversion",build,&n,NULL,0) || strcmp(build,"20G75")) return;
+    dispatch_async(dispatch_get_main_queue(),^{mark("START");install(0);});
+#endif
 }
-
-static void cbg_log_imp_state(const char *tag) {
-    Class cls = objc_getClass("SBAppViewController");
-    SEL sel = NSSelectorFromString(@"sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
-    Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
-    if (!m) { cbg_log([NSString stringWithFormat:@"%s class/method missing", tag]); return; }
-    IMP cur = method_getImplementation(m);
-    const void *p = cbg_strip((const void *)cur);
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    const char *path = (dladdr(p, &info) && info.dli_fname) ? info.dli_fname : "(none)";
-    cbg_log([NSString stringWithFormat:@"%s cur=%p path=%s wrapped=%d", tag, p, path, g_wrapped]);
-}
-
-static void cbg_try_install(void) {
-    if (g_wrapped) return;
-    Class cls = objc_getClass("SBAppViewController");
-    if (!cls) return;
-    SEL sel = NSSelectorFromString(@"sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
-    if (!sel) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    IMP cur = method_getImplementation(m);
-    if (!cur) return;
-    if (!cbg_is_carBridge_imp(cur)) return; // wait until CarBridge's hook is installed
-
-    g_carBridgeEntry = cur;
-    method_setImplementation(m, (IMP)cbg_guard);
-    g_wrapped = YES;
-    cbg_log_imp_state("WRAPPED");
-    cbg_rawfmt("WRAPPED cur=%p guard=%p\n", cbg_strip((const void *)cur), cbg_strip((const void *)cbg_guard));
-}
-
-static void cbg_poll(int n) {
-    if (g_wrapped || n > 300) return;
-    cbg_try_install();
-    if (g_wrapped) return;
-    if (n == 4 || n == 30 || n == 120) {
-        cbg_log_imp_state("POLL");
-        Class cls = objc_getClass("SBAppViewController");
-        SEL sel = NSSelectorFromString(@"sceneHandle:didUpdateSettingsWithDiff:previousSettings:");
-        Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
-        IMP cur = m ? method_getImplementation(m) : NULL;
-        const void *p = cbg_strip((const void *)cur);
-        Dl_info info; memset(&info, 0, sizeof(info));
-        const char *path = (p && dladdr(p, &info) && info.dli_fname) ? info.dli_fname : "(none)";
-        cbg_rawfmt("POLL n=%d cur=%p path=%s\n", n, p, path);
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        cbg_poll(n + 1);
-    });
-}
-
-__attribute__((constructor)) static void cbg_ctor(void) {
-    BOOL allowed = cbg_boot_allowed();
-    cbg_raw("ctor-enter\n");
-    cbg_log(allowed ? @"loaded" : @"loaded (disabled)");
-    if (!allowed) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        cbg_raw("async-enter\n");
-        cbg_poll(0);
-    });
-}
+#endif
