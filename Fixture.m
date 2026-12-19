@@ -31,6 +31,12 @@ static void check(FixtureObserver *observer, NSException *e, BOOL shouldThrow) {
     assert(calls==before+1 && thrown==shouldThrow); cases++;
 }
 int main(int argc,char **argv) { @autoreleasepool {
+    #if defined(__arm64e__)
+    puts("HOST=arm64e");
+    #elif defined(__arm64__)
+    puts("HOST=arm64");
+    #endif
+    fflush(stdout);
     if(argc==2){void *module=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);if(!module){fprintf(stderr,"%s\n",dlerror());return 2;}puts("DLOPEN_OK");}
     FixtureObserver *o=[FixtureObserver new]; a=[NSObject new];b=[NSObject new];c=[NSObject new];
     NSString *reason=@"Something changed the scene's (demo) foreground status out from underneath us (current mode: 2, diff: d, window: w).";

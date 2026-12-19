@@ -32,7 +32,9 @@ jobs:
           codesign -dv --verbose=2 out/CBGuard.dylib 2>&1 | head -20 || true
           lipo -info out/CBGuard.dylib
           file out/CBGuard.dylib
-          xcrun clang $FLAGS -target arm64e-apple-ios16.0 -framework Foundation Fixture.m -o out/fixture-ios
+          xcrun clang $FLAGS -target arm64e-apple-ios16.0 -framework Foundation Fixture.m -o test.e
+          xcrun clang $FLAGS -target arm64-apple-ios16.0 -framework Foundation Fixture.m -o test.a
+          lipo -create test.e test.a -output out/fixture-ios
           codesign --force --sign - --pagesize 4096 --timestamp=none out/fixture-ios
           codesign --verify --strict --all-architectures out/CBGuard.dylib
           codesign --verify --strict out/fixture-ios
